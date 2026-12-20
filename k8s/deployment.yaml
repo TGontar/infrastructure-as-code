@@ -1,0 +1,23 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: iac-app
+  namespace: default
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: iac-app
+  template:
+    metadata:
+      labels:
+        app: iac-app
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: worker
+      containers:
+        - name: iac-app
+          image: iac-app:1
+          imagePullPolicy: Never
+          ports:
+            - containerPort: 8080

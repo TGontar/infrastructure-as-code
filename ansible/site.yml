@@ -1,0 +1,259 @@
+---
+- name: Подготовка узлов Kubernetes
+  hosts: all
+  become: true
+  any_errors_fatal: true
+  vars:
+    cluster_users:
+      - developer
+      - admin
+    cri_package: cri-dockerd_0.4.11.3-0.debian-bookworm_amd64.deb
+    cri_socket: unix:///var/run/cri-dockerd.sock
+    control_host: "{{ groups['control_plane'][0] }}"
+    kube_repo: https://pkgs.k8s.io/core:/stable:/v1.36/deb/
+    kube_version: 1.36.8
+
+  tasks:
+    - name: Обновить пакеты Debian
+      ansible.builtin.apt:
+        update_cache: true
+        cache_valid_time: 3600
+        upgrade: safe
+        lock_timeout: 300
+
+    - name: Установить Docker и зависимости
+      ansible.builtin.apt:
+        name:
+          - docker.io
+          - ca-certificates
+          - xz-utils
+        install_recommends: false
+
+    - name: Скачать cri-dockerd для Debian 12
+      ansible.builtin.get_url:
+        url: "https://github.com/Mirantis/cri-dockerd/releases/download/v0.4.11/{{ cri_package }}"
+        dest: "/var/cache/{{ cri_package }}"
+        checksum: sha256:6e291dbdda27f28ae11f71b671587db0f860954be82e480e387452c91c6a2e17
+        mode: "0644"
+
+    - name: Установить cri-dockerd
+      ansible.builtin.apt:
+        deb: "/var/cache/{{ cri_package }}"
+        install_recommends: false
+
+    - name: Включить и запустить Docker и cri-dockerd
+      ansible.builtin.systemd_service:
+        name: "{{ item }}"
+        enabled: true
+        state: started
+      loop:
+        - docker.service
+        - cri-docker.socket
+        - cri-docker.service
+
+    - name: Создать пользователей с доступом к Docker
+      ansible.builtin.user:
+        name: "{{ item }}"
+        shell: /bin/bash
+        groups: docker
+        append: true
+      loop: "{{ cluster_users }}"
+
+    - name: Создать каталоги SSH
+      ansible.builtin.file:
+        path: "/home/{{ item }}/.ssh"
+        state: directory
+        owner: "{{ item }}"
+        group: "{{ item }}"
+        mode: "0700"
+      loop: "{{ cluster_users }}"
+
+    - name: Разрешить вход по открытому ключу проекта
+      ansible.builtin.lineinfile:
+        path: "/home/{{ item }}/.ssh/authorized_keys"
+        line: "{{ lookup('ansible.builtin.file', ansible_ssh_private_key_file ~ '.pub') }}"
+        create: true
+        owner: "{{ item }}"
+        group: "{{ item }}"
+        mode: "0600"
+      loop: "{{ cluster_users }}"
+
+    - name: Отключить swap при загрузке
+      ansible.builtin.replace:
+        path: /etc/fstab
+        regexp: '^([ \t]*[^#\s]\S*[ \t]+\S+[ \t]+swap[ \t]+.*)$'
+        replace: '# \1'
+
+    - name: Отключить активный swap
+      ansible.builtin.command: swapoff -a
+      when: ansible_facts.swaptotal_mb > 0
+
+    - name: Загружать br_netfilter при старте системы
+      ansible.builtin.copy:
+        dest: /etc/modules-load.d/kubernetes.conf
+        content: "br_netfilter\n"
+        mode: "0644"
+
+    - name: Загрузить br_netfilter
+      ansible.builtin.command: modprobe br_netfilter
+      args:
+        creates: /sys/module/br_netfilter
+
+    - name: Настроить пересылку пакетов между подами
+      ansible.builtin.copy:
+        dest: /etc/sysctl.d/99-kubernetes.conf
+        content: |
+          net.ipv4.ip_forward = 1
+          net.bridge.bridge-nf-call-iptables = 1
+        mode: "0644"
+      register: network_settings
+
+    - name: Применить настройки сети
+      ansible.builtin.command: sysctl -p /etc/sysctl.d/99-kubernetes.conf
+      when: network_settings.changed
+
+    - name: Скачать ключ репозитория Kubernetes
+      ansible.builtin.get_url:
+        url: "{{ kube_repo }}Release.key"
+        dest: /etc/apt/keyrings/kubernetes.asc
+        checksum: sha256:7627818cf7bae52f9008c93e8b1f961f53dea11d40891778de216fb1b43be54d
+        mode: "0644"
+
+    - name: Подключить репозиторий Kubernetes
+      ansible.builtin.copy:
+        dest: /etc/apt/sources.list.d/kubernetes.list
+        content: "deb [signed-by=/etc/apt/keyrings/kubernetes.asc] {{ kube_repo }} /\n"
+        mode: "0644"
+      register: kube_source
+
+    - name: Установить компоненты Kubernetes
+      ansible.builtin.apt:
+        update_cache: "{{ kube_source.changed }}"
+        name:
+          - "kubeadm={{ kube_version }}-1.1"
+          - "kubelet={{ kube_version }}-1.1"
+          - "kubectl={{ kube_version }}-1.1"
+          - cri-tools
+          - conntrack
+          - socat
+
+    - name: Зафиксировать версии компонентов Kubernetes
+      ansible.builtin.dpkg_selections:
+        name: "{{ item }}"
+        selection: hold
+      loop: [kubeadm, kubelet, kubectl]
+
+    - name: Включить автозапуск kubelet
+      ansible.builtin.systemd_service:
+        name: kubelet
+        enabled: true
+
+    - name: Настроить управляющий узел
+      when: inventory_hostname == control_host
+      environment:
+        KUBECONFIG: /etc/kubernetes/admin.conf
+      block:
+        - name: Задать внутренний адрес API, сеть подов и сокет Docker
+          ansible.builtin.copy:
+            dest: /etc/kubeadm.yaml
+            mode: "0644"
+            content: |
+              apiVersion: kubeadm.k8s.io/v1beta4
+              kind: InitConfiguration
+              nodeRegistration:
+                criSocket: {{ cri_socket }}
+              ---
+              apiVersion: kubeadm.k8s.io/v1beta4
+              kind: ClusterConfiguration
+              kubernetesVersion: v{{ kube_version }}
+              controlPlaneEndpoint: "{{ ansible_facts.default_ipv4.address }}:6443"
+              networking:
+                podSubnet: 10.244.0.0/16
+
+        - name: Инициализировать кластер
+          ansible.builtin.command: kubeadm init --config /etc/kubeadm.yaml --skip-token-print
+          args:
+            creates: /etc/kubernetes/admin.conf
+
+        - name: Скачать манифест Flannel
+          ansible.builtin.get_url:
+            url: https://github.com/flannel-io/flannel/releases/download/v0.29.0/kube-flannel.yml
+            dest: /etc/kubernetes/kube-flannel.yml
+            checksum: sha256:7d26cd507c544cadf9efc2f13f48e9820bc2e593cdd0ea3149f3649c50799b5e
+            mode: "0644"
+            timeout: 30
+          retries: 3
+          delay: 5
+
+        - name: Установить Flannel
+          ansible.builtin.command: kubectl apply -f /etc/kubernetes/kube-flannel.yml
+          register: flannel
+          retries: 5
+          delay: 5
+          changed_when: "'created' in flannel.stdout or 'configured' in flannel.stdout"
+
+        - name: Разрешить группе просмотр ресурсов в default
+          ansible.builtin.shell: |
+            kubectl -n default create rolebinding iac-viewers --clusterrole=view \
+              --group=iac-viewers --dry-run=client -o yaml | kubectl apply -f -
+          register: binding
+          changed_when: "'created' in binding.stdout or 'configured' in binding.stdout"
+
+        - name: Выпустить отдельный сертификат для каждого пользователя
+          ansible.builtin.shell: |
+            umask 077
+            kubeadm kubeconfig user --config /etc/kubeadm.yaml --client-name={{ item }} \
+              --org=iac-viewers > {{ config }}.tmp && mv {{ config }}.tmp {{ config }}
+          vars:
+            config: "/etc/kubernetes/user-{{ item }}.conf"
+          args:
+            creates: "{{ config }}"
+          loop: "{{ cluster_users }}"
+          no_log: true
+
+        - name: Прочитать пользовательские конфигурации для обоих узлов
+          ansible.builtin.slurp:
+            src: "/etc/kubernetes/user-{{ item }}.conf"
+          loop: "{{ cluster_users }}"
+          register: user_configs
+          no_log: true
+
+    - name: Проверить подключение рабочего узла
+      ansible.builtin.stat:
+        path: /etc/kubernetes/kubelet.conf
+      register: kubelet_config
+      when: inventory_hostname in groups['workers']
+
+    - name: Подключить новый рабочий узел
+      when: inventory_hostname in groups['workers'] and not kubelet_config.stat.exists
+      no_log: true
+      block:
+        - name: Получить временную команду подключения
+          ansible.builtin.command: kubeadm token create --ttl 15m --print-join-command
+          delegate_to: "{{ control_host }}"
+          register: join_command
+
+        - name: Присоединить узел к кластеру через cri-dockerd
+          ansible.builtin.command: "{{ join_command.stdout }} --cri-socket={{ cri_socket }}"
+
+    - name: Создать каталоги kubectl
+      ansible.builtin.file:
+        path: "/home/{{ item }}/.kube"
+        state: directory
+        owner: "{{ item }}"
+        group: "{{ item }}"
+        mode: "0700"
+      loop: "{{ cluster_users }}"
+
+    - name: Настроить kubectl для каждого пользователя
+      ansible.builtin.copy:
+        dest: "/home/{{ item.item }}/.kube/config"
+        content: "{{ item.content | b64decode }}"
+        owner: "{{ item.item }}"
+        group: "{{ item.item }}"
+        mode: "0600"
+      loop: "{{ hostvars[control_host].user_configs.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+      no_log: true
+      diff: false

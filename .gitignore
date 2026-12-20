@@ -29,6 +29,31 @@ go.work.sum
 # env file
 .env
 
+# Local cloud credentials and SSH keys
+authorized_key*.json
+key.json
+iam-key*.json
+iac-terraform.json
+iac_yc
+*openrc*.sh
+vkcs_provider.tf
+*.pem
+*.key
+
+# Terraform working files, local values, state and saved plans
+.terraform/
+*.tfstate*
+*.tfvars
+*.tfvars.json
+*.tfplan
+terraform/plan
+terraform/tfplan
+crash*.log
+
+# Course materials with embedded credentials
+/docs/practice/VK Cloud + terraform.pdf
+/docs/practice/VK Cloud + Terraform.excalidraw
+
 # Editor/IDE
-# .idea/
+.idea/
 # .vscode/
