@@ -7,6 +7,7 @@
     cluster_users:
       - developer
       - admin
+      - tester
     cri_package: cri-dockerd_0.4.11.3-0.debian-bookworm_amd64.deb
     cri_socket: unix:///var/run/cri-dockerd.sock
     control_host: "{{ groups['control_plane'][0] }}"

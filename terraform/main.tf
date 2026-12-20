@@ -41,8 +41,8 @@ locals {
     worker = {
       zone   = "ru-central1-d"
       cidr   = "192.168.51.0/24"
-      cores  = 2
-      memory = 2
+      cores  = 4
+      memory = 4
       disk   = { type = "network-hdd", size = 20 }
     }
   }
@@ -125,7 +125,10 @@ resource "yandex_compute_instance" "node" {
   }
 
   lifecycle {
-    ignore_changes = [boot_disk[0].initialize_params[0].image_id]
+    ignore_changes = [
+      boot_disk[0].initialize_params[0].image_id,
+      metadata["serial-port-enable"]
+    ]
   }
 }
 
